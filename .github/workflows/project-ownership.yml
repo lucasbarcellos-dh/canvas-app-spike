@@ -1,0 +1,78 @@
+# Seeded into the spike's throwaway repo as .github/workflows/project-ownership.yml, not into Canvas.
+# The App branch Canvas's ownership check would gain: a PR the Canvas App opened and last pushed passes when the App's
+# "Canvas deploy record" check run on this exact commit lists every changed file. Anything else takes the human path,
+# which in the spike simply fails, so a human push onto an App PR shows the record no longer counts.
+name: Project ownership
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+  checks: read
+
+jobs:
+  ownership:
+    name: Project ownership
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Check changed files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PUSHER: ${{ github.actor }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          REPO: ${{ github.repository }}
+          CANVAS_APP_ID: ${{ vars.CANVAS_APP_ID }}
+          CANVAS_APP_SLUG: ${{ vars.CANVAS_APP_SLUG }}
+        run: |
+          CHANGED=$(git diff --name-only --no-renames "origin/$BASE_REF...HEAD")
+          echo "Opened by: $PR_AUTHOR, pushed by: $PUSHER"
+          echo "Changed files:"; echo "$CHANGED"
+          BOT="${CANVAS_APP_SLUG}[bot]"
+
+          if [ -n "$CANVAS_APP_ID" ] && [ "$PR_AUTHOR" = "$BOT" ] && [ "$PUSHER" = "$BOT" ]; then
+            # Only the App can post a check run as itself, so app_id makes the record unforgeable. The backend posts it
+            # before moving the branch; the retries cover a record that lands a moment late.
+            RECORD=""
+            for attempt in 1 2 3 4 5 6; do
+              RECORD=$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?app_id=$CANVAS_APP_ID&check_name=Canvas%20deploy%20record" \
+                --jq '[.check_runs[] | select(.conclusion == "success")][0].output.text // empty')
+              [ -n "$RECORD" ] && break
+              echo "No deploy record yet (attempt $attempt)"; sleep 10
+            done
+            if [ -z "$RECORD" ]; then echo "ERROR: no Canvas deploy record on $HEAD_SHA."; exit 1; fi
+            JSON=$(printf '%s\n' "$RECORD" | sed '1d;$d')
+            if [ "$(echo "$JSON" | jq -r .head)" != "$HEAD_SHA" ]; then echo "ERROR: the record is for another commit."; exit 1; fi
+            echo "Deployed by $(echo "$JSON" | jq -r .deployer.email) as $(echo "$JSON" | jq -r .role) of $(echo "$JSON" | jq -r .project)"
+            PATHS=$(echo "$JSON" | jq -r '.paths[]')
+            # Whatever the record says, it may name only one project folder and its owner's profile.
+            OWNER=$(echo "$JSON" | jq -r '.project | split("/")[0]')
+            for p in $PATHS; do
+              case "$p" in
+                "src/users/$OWNER/user.config.ts") ;;
+                "src/users/$(echo "$JSON" | jq -r .project)") ;;
+                *) echo "ERROR: the record names a path outside the project: $p"; exit 1 ;;
+              esac
+            done
+            OUTSIDE=""
+            while IFS= read -r file; do
+              [ -z "$file" ] && continue
+              inside=""
+              for p in $PATHS; do case "$file" in "$p"|"$p"/*) inside=1 ;; esac; done
+              if [ -z "$inside" ]; then OUTSIDE="${OUTSIDE}${file}"$'\n'; fi
+            done <<< "$CHANGED"
+            if [ -n "$OUTSIDE" ]; then echo "ERROR: files outside the recorded paths:"; printf '%s' "$OUTSIDE"; exit 1; fi
+            echo "All changes match the Canvas deploy record — OK."
+            exit 0
+          fi
+
+          echo "Not the Canvas App's own PR and push: Canvas's existing checks would run here. The spike fails instead."
+          exit 1
