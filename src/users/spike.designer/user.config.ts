@@ -1,1 +1,1 @@
-export default { emails: ['spike.designer@example.com'], githubUsername: '' };
+export default { emails: ['nobody.canvas.spike@example.com'], githubUsername: '' };
